@@ -13,7 +13,7 @@ covers:
   - packages/storage/src/neobot_storage/models.py
   - packages/storage/src/neobot_storage/repositories/archive.py
   - packages/storage/src/neobot_storage/repositories/archive_snapshot.py
-verified_against: b0c12261
+verified_against: a46bb0f2
 verified_hash: 7e63d0750739
 ---
 

@@ -3,8 +3,8 @@ flow: 18-user-profiles
 covers:
   - app/src/neobot_app/user_profiles.py
   - app/src/neobot_app/favorability.py
-verified_against: b0c12261
-verified_hash: 6acd21dd1d59
+verified_against: a46bb0f2
+verified_hash: e8b4cdf5412e
 ---
 
 # 18 用户画像与好感度

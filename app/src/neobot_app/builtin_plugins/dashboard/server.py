@@ -23,10 +23,12 @@ from neobot_app.panel_auth import get_panel_password_store
 
 from . import system as system_module
 from .api import DashboardApi, _json_error
+from .api_parts.magpie import MagpieControl
 from .bilibili_login import BilibiliQrLoginFlow
 from .qqbot_panel import QQBotPageExtension
 from .config import DashboardConfig
 from .config_manager import BotConfigManager, EnvFileManager
+from .magpie_proxy import MagpiePageProxy, is_magpie_page_path
 from .metrics import Metrics, latency_sample_capacity
 from .security import (
     IpAllowList,
@@ -168,7 +170,9 @@ class DashboardServer:
         )
         self.config_manager = BotConfigManager(config_path=config_path, backup_dir=backup_dir, logger=logger)
         self.env_manager = EnvFileManager(env_path=env_path, backup_dir=backup_dir, logger=logger)
+        self.magpie = MagpieControl(self.data_dir, config.magpie_web_port)
         self.api = DashboardApi(console=self)
+        self._magpie_page_proxy = MagpiePageProxy(self)
         self.bilibili_login = BilibiliQrLoginFlow(lambda: self.api._service("bilibili_service"))
 
         self._config_cache: dict[str, Any] = {}
@@ -341,6 +345,13 @@ class DashboardServer:
                 "HTTP 明文下登录凭据可能被同网段嗅探。仅本机使用请把 dashboard.host 改为 127.0.0.1；"
                 "跨机/公网访问请经 HTTPS 反向代理，并在确认 HTTPS 生效后把 dashboard.secure_cookies 设为 true"
             )
+        if hasattr(self, "magpie"):
+            from neobot_app.magpie.catalog import register_manager
+
+            register_manager(self.magpie.manager)
+            await self.magpie.manager.restore()
+            if self.magpie.manager.running:
+                await self.api._reload_config(extra_changed_paths=("env",))
         return self.public_url
 
     async def stop(self) -> None:
@@ -357,6 +368,13 @@ class DashboardServer:
         self._site = None
         self.public_url = None
         self.bound_port = None
+        if hasattr(self, "magpie"):
+            from neobot_app.magpie.catalog import register_manager
+
+            register_manager(None)
+            await self.magpie.close()
+        if hasattr(self, "_magpie_page_proxy"):
+            await self._magpie_page_proxy.close()
         self.metrics.flush()
 
     # ------------------------------------------------------------------
@@ -424,6 +442,9 @@ class DashboardServer:
         self._route(app, "POST", "/api/config", self.api.config_save)
         self._route(app, "POST", "/api/config/validate", self.api.config_validate)
         self._route(app, "POST", "/api/config/reload", self.api.config_reload)
+        for action in ("status", "catalog", "open", "install", "cancel", "start", "stop"):
+            method = "GET" if action in ("status", "catalog") else "POST"
+            self._route(app, method, f"/api/magpie/{action}", self.api.magpie_action)
         self._route(app, "GET", "/api/config/models", self.api.config_models)
         self._route(app, "POST", "/api/config/models/library", self.api.models_library_save)
         self._route(app, "POST", "/api/config/models/assignments", self.api.models_assignments_save)
@@ -485,6 +506,8 @@ class DashboardServer:
         self._route(app, "GET", "/favicon.ico", self._favicon)
         self._route(app, "GET", "/image/{name}", self._image)
         self._route(app, "GET", "/assets/{name}", self._asset)
+        self._route(app, "*", "/magpie", self._magpie_page)
+        self._route(app, "*", "/magpie/{tail:.*}", self._magpie_page)
         self._route(app, "GET", "/api/extensions", self.api.extensions)
         self._route(app, "GET", "/", self._index)
         # 兜底路由承接所有方法：先问 HTTP 扩展（子插件挂载的页面与接口），
@@ -539,6 +562,7 @@ class DashboardServer:
 
         # 扩展的数据接口可能不在 /api/ 下，初始化保护与会话校验必须共用这个判据。
         extension_protected = self._extension_requires_auth(path)
+        magpie_protected = is_magpie_page_path(path)
         if path in _PRE_SESSION_STATE_CHANGE_PATHS and request.method in {"POST", "PUT", "PATCH", "DELETE"}:
             # 会话建立前无法校验 CSRF token，用 Content-Type / Origin 兜住跨站提交
             guarded = _cross_site_guard(request, trust_proxy=self.config.trust_proxy_headers)
@@ -548,7 +572,11 @@ class DashboardServer:
         if not configured:
             # 未设置密码：禁止外网访问；本机只允许进入设置流程。
             # 状态接口与静态资源始终可访问，便于前端展示明确的提示。
-            if path == "/api/auth/status" or (not path.startswith(_API_PREFIX) and not extension_protected):
+            if path == "/api/auth/status" or (
+                not path.startswith(_API_PREFIX)
+                and not extension_protected
+                and not magpie_protected
+            ):
                 return await handler(request)
             if not loopback:
                 return _json_error(
@@ -578,7 +606,9 @@ class DashboardServer:
         }
         # 子插件挂载的接口（auth_prefixes）与面板 /api 一样必须先有会话；
         # 其余静态资源与 SPA 页面本身不需要鉴权（数据全部来自受保护的接口）
-        if not extension_protected and (not path.startswith(_API_PREFIX) or path in public):
+        if not extension_protected and not magpie_protected and (
+            not path.startswith(_API_PREFIX) or path in public
+        ):
             return await handler(request)
 
         token = request.headers.get("X-Token") or request.cookies.get(COOKIE_NAME) or ""
@@ -586,7 +616,7 @@ class DashboardServer:
         if session is None:
             return _json_error("需要登录", status=401)
         request["dashboard_session"] = session
-        if request.method in {"POST", "PUT", "PATCH", "DELETE"}:
+        if request.method in {"POST", "PUT", "PATCH", "DELETE"} and not magpie_protected:
             supplied = request.headers.get("X-CSRF-Token", "")
             if not supplied or not secrets_equal(supplied, session.csrf_token):
                 return _json_error("CSRF 校验失败，请刷新页面后重试", status=403)
@@ -621,7 +651,18 @@ class DashboardServer:
         if path == "/qqbot" or path.startswith("/qqbot/"):
             # 机器人通道页嵌在面板内容区（同源 iframe）里，保留侧栏；只允许同源嵌套。
             response.headers["X-Frame-Options"] = "SAMEORIGIN"
-        if path.startswith(_API_PREFIX) or self._extension_requires_auth(path):
+        if is_magpie_page_path(path):
+            # Magpie API 与页面外壳必须实时；带版本参数的静态资源允许浏览器缓存，
+            # 否则远端反复拉取数 MB 的 i18n.js/app.js 会非常慢。
+            if path == "/magpie" or path.startswith("/magpie/") and (
+                path == "/magpie/" or path.startswith("/magpie/api/")
+            ):
+                response.headers["Cache-Control"] = "no-store"
+            elif request.query.get("v") and response.status in {200, 304}:
+                response.headers["Cache-Control"] = "public, max-age=86400, immutable"
+            elif "Cache-Control" not in response.headers:
+                response.headers["Cache-Control"] = "public, max-age=3600"
+        elif path.startswith(_API_PREFIX) or self._extension_requires_auth(path):
             response.headers["Cache-Control"] = "no-store"
         from .api_parts.plugin_views import apply_plugin_view_headers
 
@@ -699,8 +740,52 @@ class DashboardServer:
         except ValueError:
             return web.Response(status=404)
         if not target.is_file():
-            return web.Response(status=404)
+            target = self._replacement_asset(folder, name)
+            if target is None:
+                return web.Response(status=404)
         return web.FileResponse(target, headers={"Cache-Control": "public, max-age=3600"})
+
+    def _replacement_asset(self, folder: str, name: str) -> Path | None:
+        """前端重新构建后，旧标签页仍可能按旧哈希名懒加载 chunk。
+
+        同一入口 chunk 只改变哈希后缀（``Deploy-旧.js`` → ``Deploy-新.js``）；
+        若缺失文件可按“前缀 + 扩展名”唯一映射到新产物，就返回它，避免旧页面
+        因旧资源被清理而整页报错。无法唯一匹配时仍按 404 处理。
+        """
+        if folder != "assets":
+            return None
+        file_name = Path(name).name
+        if file_name != name or "." not in file_name:
+            return None
+        stem, suffix = Path(file_name).stem, Path(file_name).suffix
+        if "-" not in stem:
+            return None
+        prefix = stem.rsplit("-", 1)[0]
+        if not prefix:
+            return None
+        assets_dir = _STATIC_DIR / "assets"
+        try:
+            matches = [
+                item
+                for item in assets_dir.iterdir()
+                if item.is_file()
+                and item.suffix == suffix
+                and "-" in item.stem
+                and item.stem.rsplit("-", 1)[0] == prefix
+            ]
+        except OSError:
+            return None
+        if len(matches) != 1:
+            return None
+        target = matches[0].resolve()
+        try:
+            target.relative_to(_STATIC_DIR.resolve())
+        except ValueError:
+            return None
+        return target
+
+    async def _magpie_page(self, request: web.Request) -> web.StreamResponse:
+        return await self._magpie_page_proxy.handle(request)
 
     async def _healthz(self, request: web.Request) -> web.StreamResponse:
         return web.json_response(

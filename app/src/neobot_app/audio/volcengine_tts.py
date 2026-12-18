@@ -12,6 +12,11 @@ from neobot_app.config.schemas.bot import HuoShanTTS as HuoShanTTSConfig
 from neobot_app.config.schemas.bot import TTS as TTSConfig
 from neobot_app.core import DATA_DIR
 from neobot_app.utils.file_helper import create_audio_segment
+from neobot_app.utils.http import shared_ssl_context
+
+
+_VOLCENGINE_UID = "neo-bot-user"
+_VOLCENGINE_SAMPLE_RATE = 24000
 
 
 class VolcengineTTSService:
@@ -35,7 +40,7 @@ class VolcengineTTSService:
         self._enabled = bool(config.enabled)
         self._disabled_reason: str | None = None if self._enabled else "tts disabled"
 
-        self._output_dir = self._resolve_output_dir(config.output_dir)
+        self._output_dir = DATA_DIR / "tts"
         self._output_dir.mkdir(parents=True, exist_ok=True)
 
         headers = {"X-Api-Resource-Id": self._hs.resource_id}
@@ -50,6 +55,7 @@ class VolcengineTTSService:
         self._client = httpx.AsyncClient(
             headers=headers,
             timeout=httpx.Timeout(120.0, connect=10.0),
+            verify=shared_ssl_context(trust_env=True),
         )
 
     @property
@@ -89,14 +95,14 @@ class VolcengineTTSService:
 
         speaker = voice or self._hs.speaker_id
         payload = {
-            "user": {"uid": self._hs.uid},
+            "user": {"uid": _VOLCENGINE_UID},
             "req_params": {
                 "text": text,
                 "speaker": speaker,
                 "model": self._hs.model,
                 "audio_params": {
                     "format": self._hs.format,
-                    "sample_rate": self._hs.sample_rate,
+                    "sample_rate": _VOLCENGINE_SAMPLE_RATE,
                 },
             },
         }
@@ -147,9 +153,3 @@ class VolcengineTTSService:
                 detail = "<unable to read response body>"
             raise RuntimeError(f"火山引擎 TTS 请求失败: HTTP {response.status_code}: {detail}")
 
-    @staticmethod
-    def _resolve_output_dir(output_dir: str) -> Path:
-        path = Path(output_dir).expanduser()
-        if path.is_absolute():
-            return path
-        return (DATA_DIR.parent / path).resolve()
